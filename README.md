@@ -47,9 +47,13 @@ unless `VRM_AGENTS_TRACING=1` (and then without inputs and outputs), and respons
 Both call providers follow one script, `voice.openai.agent_prompt` (the Sarvam agent's prompt file, filled with the
 case's facts), and both put the result on the case the same way: transcript, summary, notes, then the written
 follow-up. OpenAI does not dial phones: a telephony provider (Twilio, Exotel, Plivo...) carries the call over SIP to
-`sip:<OPENAI_PROJECT_ID>@sip.api.openai.com;transport=tls`. Point a number's SIP trunk there and incoming calls are
-answered for the caller's open case; outbound calls also need that provider's dialer (`TELEPHONY_PROVIDER`; none is
-built in yet, so until then the customer gets the written follow-up and the console says why). In the OpenAI
+`sip:<OPENAI_PROJECT_ID>@sip.api.openai.com;transport=tls`. Outbound calls need that provider's dialer
+(`TELEPHONY_PROVIDER`; none is built in yet, so until then the customer gets the written follow-up and the console says
+why). A call is answered with the customer's facts only when it carries the signed, expiring, single-use token of a
+call this server placed (header `X-VRM-Case`). Calls known only by the caller's number are rejected unless
+`voice.openai.inbound_calls` is on, and even then are answered without any application details (a caller number can be
+spoofed): the agent offers a call back from the RM. `voice.openai.agent_prompt` must be a `.md` file under
+`config/voice/`, since its text is sent to the AI. In the OpenAI
 project, set the webhook for `realtime.call.incoming` to `<PUBLIC_BASE_URL>/voice/openai/webhook`. Models and voices
 are in `voice.openai` (`speech_to_text`, `text_to_speech`, `tts_voice`, `realtime_model`, `realtime_voice`).
 
@@ -445,8 +449,9 @@ Console > Configuration > **Policies → configuration** (API: `/api/policies`, 
    - unsupported documents are left out of the configuration rather than forced into a wrong type
 4. **Review**: the generated configuration, and a simulation of every applicant type showing what each would be
    asked for. The reviewer can edit the configuration (it is re-checked) and records a decision on each issue.
-5. **Approve & publish**: this stays blocked while any blocking issue is open, and the approver must not be the
-   uploader. Publishing writes an immutable `config/published/<version>.yaml` with the approval record on top,
+5. **Approve & publish**: this stays blocked while any blocking issue is open, and the approver must be someone
+   other than the uploader, anyone who edited the draft and anyone who decided its issues. A draft cannot change the
+   receiving system (`destination`: where packages go and which secret goes with them). Publishing writes an immutable `config/published/<version>.yaml` with the approval record on top,
    and makes it active for new cases. Cases in progress keep the version they started on. The server restarts
    on the last published version.
 
@@ -688,7 +693,7 @@ pip install -r requirements-dev.txt   # pytest, and the official A2A SDK for the
 pytest -q
 ```
 
-220 tests, no network. They stub the AI, the Meta Graph API, SMTP and Sarvam, and cover:
+230 tests, no network. They stub the AI, the Meta Graph API, SMTP and Sarvam, and cover:
 - the document flow and rules
 - WhatsApp signatures, buttons, uploads, de-duplication, 24-hour templates and RM commands
 - email threading, attachments and loop protection

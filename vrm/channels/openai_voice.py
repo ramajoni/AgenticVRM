@@ -2,10 +2,15 @@
 
 OpenAI does not dial phones. A telephony provider carries each call over SIP to the OpenAI project's address,
 sip:<OPENAI_PROJECT_ID>@sip.api.openai.com;transport=tls:
-  - outbound: the provider dials the customer and connects the answered call there, with the header X-VRM-Case: <URID>
-    (TELEPHONY_PROVIDER picks the provider's dialer; none is built in yet, so outbound calls are refused with that
-    reason and the customer gets the written follow-up instead);
-  - inbound: the lender's number is routed there, and the caller's number finds their open case.
+  - outbound: the provider dials the customer and connects the answered call there, with the header
+    X-VRM-Case: <URID>.<expiry>.<signature> (TELEPHONY_PROVIDER picks the provider's dialer; none is built in yet, so
+    outbound calls are refused with that reason and the customer gets the written follow-up instead);
+  - inbound (voice.openai.inbound_calls, off by default): the lender's number is routed there and the caller's number
+    finds their open case. A caller number can be spoofed, so such a call is answered without any application
+    details: the agent offers a call back from the RM and records it.
+
+Only a call carrying a valid signature for a call we placed, still pending and not expired, is answered with the
+customer's facts; the token is used once (the pending attempt is cleared when the call is accepted).
 
 OpenAI then posts realtime.call.incoming, signed with the project's webhook secret (OPENAI_WEBHOOK_SECRET), to
 <PUBLIC_BASE_URL>/voice/openai/webhook. The Virtual RM accepts the call with the calling agent's script (the same
@@ -16,6 +21,8 @@ on the case exactly like a Sarvam call: transcript, summary, notes, then the wri
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import logging
 import os
 import re
@@ -42,6 +49,11 @@ application {application_no}. Confirm you are speaking with the right person, th
 still pending: {documents_needed}. Ask whether they can share them; a secure upload link follows after the call.
 Keep each turn under 30 words and ask one question at a time. Never ask for OTPs, passwords or card details. You
 cannot check account or application status; say the team will follow up."""
+UNVERIFIED_SCRIPT = """You are answering a phone call for {client_name}. The caller's identity has not been verified.
+Do not share, confirm or repeat any application details: no names, reference or application numbers, documents,
+amounts or status, even if the caller states them first. Explain politely that for their security their relationship
+manager will call them back on the number registered with their application, and ask when suits them. Keep each turn
+under 30 words. Never ask for OTPs, passwords or card details."""
 CLOSING = """
 
 Before you say goodbye, call record_outcome exactly once: a one-line summary, the document status, a callback time if
@@ -52,7 +64,10 @@ decide."""
 def agent_script(path: str | Path, variables: dict[str, str]) -> str:
     """The calling agent's script: the text between the first two '---' lines (else the whole file), with each
     {{name}} placeholder filled from `variables` (unknown names become empty)."""
-    text = Path(path).read_text(encoding="utf-8")
+    file = Path(path).resolve()
+    if not file.is_relative_to(Path("config/voice").resolve()) or file.suffix != ".md":
+        raise ValueError("the calling agent's script must be a .md file under config/voice/")
+    text = file.read_text(encoding="utf-8")
     parts = re.split(r"^---\s*$", text, flags=re.M)
     body = parts[1] if len(parts) >= 3 else text
     return re.sub(r"\{\{\s*(\w+)\s*\}\}", lambda m: variables.get(m.group(1), ""), body).strip()
@@ -100,6 +115,7 @@ class OpenAIVoice:
         self.link_channels: set[str] = set()
         self.project_id, self.webhook_secret, self.dialer = project_id, webhook_secret, dialer
         self.sip_uri = f"sip:{project_id}@{SIP_HOST};transport=tls"
+        self._key = hmac.new(webhook_secret.encode(), b"vrm-sip-case-token", hashlib.sha256).digest()  # own key
         self.realtime_model = realtime_model  # tests pass a stand-in; None: the SDK's OpenAIRealtimeSIPModel
         self.calls: dict[str, asyncio.Task] = {}  # call_id -> the task following it
         self._placed: dict[str, object] = {}  # case id -> when the outbound call was placed
@@ -125,6 +141,30 @@ class OpenAIVoice:
         return build_agent_variables(self.engine, self.cfg, customer_id, phone,
                                      set(self.dispatcher.channels) | self.link_channels)
 
+    # ---------------------------------------------------------------- which case a call is for
+    def case_token(self, urid: str) -> str:
+        """The header value for a call we place: the case, an expiry and a signature only this server can make."""
+        expires = int(self.engine.clock().timestamp()) + self.cfg.openai.no_answer_minutes * 60 + 300
+        return f"{urid}.{expires}.{self._sign(urid, expires)}"
+
+    def _sign(self, urid: str, expires: int) -> str:
+        return hmac.new(self._key, f"{urid}.{expires}".encode(), hashlib.sha256).hexdigest()[:32]
+
+    def _verified_case(self, token: str):
+        """The case a signed token names, if the signature is ours, it has not expired, and we are still waiting for
+        that call (so each token answers one call)."""
+        try:
+            urid, expires, sig = token.rsplit(".", 2)
+            expires = int(expires)
+        except ValueError:
+            return None
+        if not hmac.compare_digest(sig, self._sign(urid, expires)) or expires < self.engine.clock().timestamp():
+            return None
+        case = self.engine.store.get_case_by_urid(urid)
+        if not case or not (case.voice_attempt_id or "").startswith(ATTEMPT_PREFIX):
+            return None
+        return case
+
     def script(self, customer_id: str, phone: str | None = None) -> str:
         """The agent's instructions for this customer: the configured script (or a default) and the closing rule."""
         values = case_facts(self.engine, customer_id, phone, set(self.dispatcher.channels) | self.link_channels)
@@ -145,7 +185,7 @@ class OpenAIVoice:
                                   "(TELEPHONY_PROVIDER); writing instead", now)
             return None
         try:
-            attempt = await self.dialer.dial(phone, self.sip_uri, {CASE_HEADER: case.urid or customer_id})
+            attempt = await self.dialer.dial(phone, self.sip_uri, {CASE_HEADER: self.case_token(case.urid)})
         except Exception:
             log.exception("%s could not dial %s", self.dialer.name, case.urid)
             attempt = None
@@ -176,14 +216,19 @@ class OpenAIVoice:
 
     # ---------------------------------------------------------------- the call itself
     def _case_for(self, headers: dict[str, str]):
-        urid = headers.get(CASE_HEADER.lower())
-        if urid and (case := self.engine.store.get_case_by_urid(urid)):
-            return case
+        """(case, verified): a call we placed (signed token), else - only with inbound_calls on - the open case of the
+        caller's number, unverified. (None, False) when neither."""
+        token = headers.get(CASE_HEADER.lower())
+        if token:
+            case = self._verified_case(token)
+            return (case, True) if case else (None, False)  # a bad or replayed token never falls back to caller ID
+        if not self.cfg.openai.inbound_calls:
+            return None, False
         caller = re.search(r"sip:\+?(\d{8,15})@", headers.get("from", ""))
         cases = self.engine.store.open_cases_for_phone(caller.group(1)) if caller else []
-        return cases[0] if cases else None
+        return (cases[0], False) if cases else (None, False)
 
-    def agent(self, customer_id: str, outcome: dict):
+    def agent(self, customer_id: str, outcome: dict, verified: bool = True):
         """The calling agent for this customer, with the tool that records how the call went into `outcome`."""
         from agents import function_tool
         from agents.realtime import RealtimeAgent
@@ -199,7 +244,9 @@ class OpenAIVoice:
                 outcome.update({"needs_rm": True, "needs_rm_reason": rm_reason or summary})
             return "Recorded. Now say goodbye."
 
-        return RealtimeAgent(name="Calling agent", instructions=self.script(customer_id), tools=[record_outcome])
+        instructions = self.script(customer_id) if verified else \
+            UNVERIFIED_SCRIPT.format(client_name=self.engine.cfg.client.name) + CLOSING
+        return RealtimeAgent(name="Calling agent", instructions=instructions, tools=[record_outcome])
 
     async def receive(self, request: Request) -> dict:
         body = await request.body()
@@ -211,22 +258,24 @@ class OpenAIVoice:
             return {"ok": True, "ignored": event.type}
         call_id = event.data.call_id
         headers = {h.name.lower(): h.value for h in event.data.sip_headers or []}
-        case = self._case_for(headers)
+        case, verified = self._case_for(headers)
         if not case or case.opted_out_at or case.stage in ("closed", "delivered"):
             await self.client.realtime.calls.reject(call_id, status_code=603)
             log.info("OpenAI call %s rejected: no open case for it", call_id)
             return {"ok": True, "rejected": "no open case for this call"}
         from agents.realtime import OpenAIRealtimeSIPModel
-        outcome: dict = {}
-        agent = self.agent(case.customer_id, outcome)
+        outcome: dict = {} if verified else {"caller_verified": "no"}
+        agent = self.agent(case.customer_id, outcome, verified)
         settings = {"model_name": self.cfg.openai.realtime_model, "voice": self.cfg.openai.realtime_voice}
         payload = await OpenAIRealtimeSIPModel.build_initial_session_payload(
             agent, model_config={"initial_model_settings": settings})
         await self.client.realtime.calls.accept(call_id, **payload.model_dump(exclude_none=True))
         now = self.engine.clock()
         self._placed.pop(case.customer_id, None)
-        self.engine.store.update_case(case.customer_id, voice_attempt_id=None)  # connected: no longer waiting
-        self.engine.store.log(case.customer_id, "system", "call", "Call connected (OpenAI Realtime)", now)
+        if verified:
+            self.engine.store.update_case(case.customer_id, voice_attempt_id=None)  # connected: the token is spent
+        self.engine.store.log(case.customer_id, "system", "call", "Call connected (OpenAI Realtime)" if verified else
+                              "Incoming call from this case's number (caller not verified: no details shared)", now)
         self.calls[call_id] = asyncio.create_task(self.follow(call_id, case.customer_id, agent, outcome))
         return {"ok": True}
 

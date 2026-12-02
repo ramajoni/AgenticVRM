@@ -93,6 +93,8 @@ def resolve(cfg: ClientConfig, answers: dict) -> dict:
     """Answers with every missing one filled in from the suggestions."""
     out = dict(answers or {})
     kind = out.get("kind") or "chat"
+    if kind not in KIND:  # it becomes part of a file name
+        raise ValueError(f"kind must be one of: {', '.join(KIND)}")
     for q in questions(cfg):
         if q["id"] not in out or out[q["id"]] in (None,):
             d = q["default"]

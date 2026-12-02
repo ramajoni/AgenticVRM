@@ -150,7 +150,9 @@ def test_outbound_calls_need_a_telephony_provider_then_go_to_openais_sip_address
     v.voice.dialer = FakeDialer()
     assert run(v.voice.call(v.case.customer_id, "919899000001")) == "CA-1"
     phone, sip_uri, headers = v.voice.dialer.dialled[0]
-    assert sip_uri == "sip:proj_123@sip.api.openai.com;transport=tls" and headers == {CASE_HEADER: v.case.urid}
+    assert sip_uri == "sip:proj_123@sip.api.openai.com;transport=tls" and list(headers) == [CASE_HEADER]
+    token = headers[CASE_HEADER]  # <URID>.<expiry>.<signature>: only this server can make one
+    assert token.startswith(v.case.urid + ".") and v.voice._verified_case(token).customer_id == v.case.customer_id
     assert v.eng.store.get_case(v.case.customer_id).voice_attempt_id == ATTEMPT_PREFIX + "CA-1"
 
 
@@ -161,22 +163,39 @@ def test_an_incoming_call_is_verified_matched_to_its_case_and_accepted_with_the_
         followed.append((call_id, customer_id))
     monkeypatch.setattr(v.voice, "follow", follow)
 
-    raw, headers = signed(incoming("rtc_1", {CASE_HEADER: v.case.urid, "From": "<sip:+919899000001@carrier>"}))
-    assert v.http.post("/voice/openai/webhook", content=raw, headers=headers).json() == {"ok": True}
+    def call_in(call_id, sip_headers):
+        raw, headers = signed(incoming(call_id, sip_headers))
+        return v.http.post("/voice/openai/webhook", content=raw, headers=headers).json()
+
+    v.voice.dialer = FakeDialer()
+    run(v.voice.call(v.case.customer_id, "919899000001"))  # the call we place carries a signed token
+    token = v.voice.dialer.dialled[0][2][CASE_HEADER]
+    assert call_in("rtc_1", {CASE_HEADER: token, "From": "<sip:+919899000001@carrier>"}) == {"ok": True}
     call_id, session = v.calls.accepted[0]
     assert call_id == "rtc_1" and session["type"] == "realtime" and session["model"] == "gpt-realtime-2.1"
     assert session["audio"]["output"]["voice"] == "marin" and "Rohan Kapoor" in session["instructions"]
     assert [t["name"] for t in session["tools"]] == ["record_outcome"]
     assert followed == [("rtc_1", v.case.customer_id)]
 
-    raw, headers = signed(incoming("rtc_2", {"From": "<sip:+919899000001@carrier>"}))  # inbound: found by number
-    v.http.post("/voice/openai/webhook", content=raw, headers=headers)
-    assert v.calls.accepted[-1][0] == "rtc_2"
+    urid = v.case.urid  # none of these may hear the customer's details
+    past = int(v.eng.clock().timestamp()) - 1
+    for i, header in enumerate([token,  # replayed: the token answers one call only
+                                urid,  # a bare reference anyone could guess
+                                f"{urid}.{past + 99999}.{'0' * 32}",  # forged signature
+                                f"{urid}.{past}.{v.voice._sign(urid, past)}"]):  # expired
+        assert "rejected" in call_in(f"rtc_bad{i}", {CASE_HEADER: header}), header
+    assert call_in("rtc_4", {"From": "<sip:+919899000001@carrier>"})["rejected"]  # caller ID alone: off by default
+    assert len(v.calls.accepted) == 1 and len(v.calls.rejected) == 5
 
-    raw, headers = signed(incoming("rtc_3", {"From": "<sip:+911100000000@carrier>"}))  # nobody we know
-    assert "rejected" in v.http.post("/voice/openai/webhook", content=raw, headers=headers).json()
-    assert v.calls.rejected == [("rtc_3", {"status_code": 603})]
+    v.cfg.voice.openai.inbound_calls = True  # switched on: answered, but with no application details at all
+    assert call_in("rtc_5", {"From": "<sip:+919899000001@carrier>"}) == {"ok": True}
+    session = v.calls.accepted[-1][1]
+    assert "not been verified" in session["instructions"] and "Rohan" not in session["instructions"]
+    assert "SBI-LN-77" not in session["instructions"]
+    assert "caller not verified" in v.eng.store.timeline(v.case.customer_id)[-1]["text"]
+    assert call_in("rtc_6", {"From": "<sip:+911100000000@carrier>"})["rejected"]  # nobody we know
 
+    raw, headers = signed(incoming("rtc_7", {CASE_HEADER: token}))
     headers["webhook-signature"] = "v1,forged"
     assert v.http.post("/voice/openai/webhook", content=raw, headers=headers).status_code == 401
 
@@ -215,7 +234,21 @@ def test_the_console_says_what_openai_calls_still_need(v):
     assert row["status"] == DOWN and "TELEPHONY_PROVIDER" in row["detail"] and row["name"] == "OpenAI Realtime calls"
 
 
-def test_agent_script_takes_only_the_prompt_between_the_lines(tmp_path):
-    f = tmp_path / "agent.md"
+def test_agent_script_takes_only_the_prompt_between_the_lines(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "config" / "voice").mkdir(parents=True)
+    f = tmp_path / "config" / "voice" / "agent.md"
     f.write_text("How to paste this.\n\n---\nHello {{user_name}}, about {{ missing }}.\n---\n\nVariables: ...")
-    assert agent_script(f, {"user_name": "Neha"}) == "Hello Neha, about ."
+    assert agent_script("config/voice/agent.md", {"user_name": "Neha"}) == "Hello Neha, about ."
+    (tmp_path / ".env").write_text("OPENAI_API_KEY=sk-secret")
+    with pytest.raises(ValueError):  # the script goes to the AI as instructions: never any other file
+        agent_script(tmp_path / ".env", {})
+
+
+@pytest.mark.parametrize("path", [".env", "config/voice/../../.env", "/etc/passwd", "C:/x/config/voice/a.md",
+                                  "config/voice/a.txt", "config\\voice\\..\\..\\.env", "\\\\server\\share\\a.md"])
+def test_the_configuration_refuses_a_calling_script_outside_config_voice(path):
+    from vrm.core.config import OpenAIVoiceConfig
+    with pytest.raises(ValueError):
+        OpenAIVoiceConfig(agent_prompt=path)
+    assert OpenAIVoiceConfig(agent_prompt="config/voice/sbi_ram_agent.md").agent_prompt

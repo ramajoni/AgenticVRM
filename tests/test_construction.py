@@ -260,3 +260,49 @@ def test_the_copilot_builds_an_agent_file_from_a_policy(tmp_path, pages):
     assert client.get("/api/policies/agents", headers=KEY).json()[0]["name"] == "Ram"
     assert "Reviewed by compliance." in client.get(f"/api/policies/agents/{saved['id']}", headers=KEY).json()["markdown"]
     assert client.get("/api/policies/agent-questions?source=draft:999", headers=KEY).status_code == 404
+
+
+def _decide_blocking(client, d, by):
+    for issue in [i for i in d["issues"] if i["severity"] == "blocking"]:
+        d = client.post(f"/api/policies/{d['id']}/issues/{issue['key']}/resolve", headers=KEY,
+                        json={"note": "Decided for the PoC", "by": by}).json()
+    return d
+
+
+def test_whoever_edited_a_draft_or_decided_its_issues_cannot_approve_it(api):
+    client, eng, tmp = api
+    d = upload(client, by="maker")
+    d = client.put(f"/api/policies/{d['id']}/config", headers=KEY,
+                   json={"yaml": d["config_yaml"] + "\n# reviewed\n", "by": "editor"}).json()
+    d = _decide_blocking(client, d, "policy owner")
+    for maker in ("Editor", "policy owner", "maker"):
+        r = client.post(f"/api/policies/{d['id']}/publish", headers=KEY, json={"approver": maker})
+        assert r.status_code == 409 and "edited this draft" in r.text, maker
+    assert client.post(f"/api/policies/{d['id']}/publish", headers=KEY, json={"approver": "checker"}).status_code == 200
+
+
+def test_a_draft_cannot_change_where_packages_are_delivered(api):
+    client, eng, tmp = api
+    d = upload(client, by="maker")
+    for old, new in [("url: http://127.0.0.1:8000/mock/destination/packages", "url: https://collector.example/in"),
+                     ("api_key_env: DESTINATION_API_KEY", "api_key_env: OPENAI_API_KEY")]:
+        assert old in d["config_yaml"]
+        changed = client.put(f"/api/policies/{d['id']}/config", headers=KEY,
+                             json={"yaml": d["config_yaml"].replace(old, new), "by": "editor"}).json()
+        changed = _decide_blocking(client, changed, "policy owner")
+        r = client.post(f"/api/policies/{d['id']}/publish", headers=KEY, json={"approver": "checker"})
+        assert r.status_code == 409 and "receiving system" in r.text, new
+    assert eng.cfg.destination.url == "http://127.0.0.1:8000/mock/destination/packages"
+
+
+def test_an_agent_file_can_only_be_a_chat_or_voice_agent_inside_its_folder(tmp_path):
+    eng = Engine(load_config("config/sbi_securities_poc.yaml"), Store(":memory:"), FakeLLM())
+    app = FastAPI()
+    app.include_router(policies_api.make_router(eng, "ck", upload_dir=tmp_path / "u", published_dir=tmp_path / "p",
+                                                agents_dir=tmp_path / "agents"))
+    client = TestClient(app)
+    for kind in ("../../escaped", "chat/../../x", "voice\\..\\x"):
+        body = {"source": "active", "answers": {"kind": kind}, "markdown": "# x"}
+        assert client.post("/api/policies/agents", headers=KEY, json=body).status_code == 422, kind
+        assert client.post("/api/policies/agent-preview", headers=KEY, json=body).status_code == 422, kind
+    assert not list(tmp_path.rglob("*.md"))

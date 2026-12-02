@@ -264,6 +264,8 @@ class Store:
             self.db.execute("UPDATE cases SET urid=? WHERE customer_id=?",
                             (self.new_urid(datetime.fromisoformat(row["created_at"])), row["customer_id"]))
         self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS cases_urid ON cases(urid)")
+        if "editors" not in {r[1] for r in self.db.execute("PRAGMA table_info(policy_drafts)")}:  # migrate older dbs
+            self.db.execute("ALTER TABLE policy_drafts ADD COLUMN editors TEXT NOT NULL DEFAULT '[]'")
         self.db.commit()
 
     # ---- cases -------------------------------------------------------------
@@ -505,6 +507,7 @@ class Store:
         d["pages"] = json.loads(d["pages"])
         d["extraction"] = json.loads(d["extraction"]) if d["extraction"] else None
         d["resolutions"] = json.loads(d["resolutions"])
+        d["editors"] = json.loads(d.get("editors") or "[]")  # everyone who edited it: none of them may approve it
         return d
 
     def policy_drafts(self) -> list[dict]:
@@ -513,7 +516,7 @@ class Store:
         return [dict(r) for r in rows]
 
     def update_policy_draft(self, draft_id: int, now: datetime, **fields) -> None:
-        for key in ("extraction", "resolutions"):
+        for key in ("extraction", "resolutions", "editors"):
             if key in fields:
                 fields[key] = json.dumps(fields[key])
         fields["updated_at"] = now.isoformat()

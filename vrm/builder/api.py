@@ -40,6 +40,7 @@ MAX_PDF_BYTES = 20 * 1024 * 1024
 
 class ConfigIn(BaseModel):
     yaml: str
+    by: str = ""  # ignored when signed in: the signed-in username edits
 
 
 class ResolveIn(BaseModel):
@@ -63,6 +64,10 @@ class FormEditIn(BaseModel):
     form_mode: Literal["page", "chat"]
     fields: list[dict]
     by: str = ""
+
+
+def _dump(model) -> dict | None:
+    return model.model_dump() if model is not None else None
 
 
 def make_router(engine: Engine, console_key: str, *, upload_dir: Path, published_dir: Path,
@@ -158,7 +163,10 @@ def make_router(engine: Engine, console_key: str, *, upload_dir: Path, published
     @r.post("/agent-preview")
     def agent_preview(body: AgentIn) -> dict:
         cfg, label = source_config(body.source)
-        answers = agent_builder.resolve(cfg, body.answers)
+        try:
+            answers = agent_builder.resolve(cfg, body.answers)
+        except ValueError as e:
+            raise HTTPException(422, str(e))
         return {"answers": answers, "markdown": agent_builder.build_markdown(cfg, answers, label, engine.clock())}
 
     @r.get("/agents")
@@ -175,7 +183,10 @@ def make_router(engine: Engine, console_key: str, *, upload_dir: Path, published
     @r.post("/agents", status_code=201)
     def save_agent(body: AgentIn, user=Depends(auth)) -> dict:
         cfg, label = source_config(body.source)
-        answers = agent_builder.resolve(cfg, body.answers)
+        try:
+            answers = agent_builder.resolve(cfg, body.answers)
+        except ValueError as e:
+            raise HTTPException(422, str(e))
         markdown = (body.markdown or "").strip() or agent_builder.build_markdown(cfg, answers, label, engine.clock())
         if len(markdown) > 200_000:
             raise HTTPException(413, "That agent file is too long.")
@@ -185,7 +196,9 @@ def make_router(engine: Engine, console_key: str, *, upload_dir: Path, published
         path = None
         if agents_dir:
             agents_dir.mkdir(parents=True, exist_ok=True)
-            path = agents_dir / f"{agent_builder.slug(name)}-{answers['kind']}-{spec_id}.md"
+            path = (agents_dir / f"{agent_builder.slug(name)}-{answers['kind']}-{spec_id}.md").resolve()
+            if path.parent != agents_dir.resolve():
+                raise HTTPException(422, "That agent file name is not allowed.")
             path.write_text(markdown + "\n", encoding="utf-8")
             store.set_agent_spec_path(spec_id, str(path))
         return {"id": spec_id, "name": name, "path": str(path) if path else None}
@@ -218,7 +231,7 @@ def make_router(engine: Engine, console_key: str, *, upload_dir: Path, published
         now = engine.clock()
         draft_id = store.create_policy_draft(f"Form edit: {product.get('name', body.product_id)}",
                                              hashlib.sha256(text.encode()).hexdigest(), [], by, now)
-        store.update_policy_draft(draft_id, now, status="draft", config_yaml=text, edited=1)
+        store.update_policy_draft(draft_id, now, status="draft", config_yaml=text, edited=1, editors=[by])
         return {"id": draft_id, "status": "draft"}
 
     @r.get("/{draft_id}")
@@ -236,11 +249,13 @@ def make_router(engine: Engine, console_key: str, *, upload_dir: Path, published
         return {"id": draft_id, "status": "extracting"}
 
     @r.put("/{draft_id}/config")
-    def save_config(draft_id: int, body: ConfigIn) -> dict:
+    def save_config(draft_id: int, body: ConfigIn, user=Depends(auth)) -> dict:
         draft = get(draft_id)
         if draft["status"] != "draft":
             raise HTTPException(409, f"Only a draft can be edited (this one is {draft['status']}).")
-        store.update_policy_draft(draft_id, engine.clock(), config_yaml=body.yaml, edited=1)
+        editor = who(user, body.by) or "console key"
+        editors = draft["editors"] + ([editor] if editor not in draft["editors"] else [])
+        store.update_policy_draft(draft_id, engine.clock(), config_yaml=body.yaml, edited=1, editors=editors)
         return construction.review(get(draft_id))
 
     @r.post("/{draft_id}/issues/{key}/resolve")
@@ -266,14 +281,22 @@ def make_router(engine: Engine, console_key: str, *, upload_dir: Path, published
         approver = who(user, body.approver)
         if not approver:
             raise HTTPException(400, "Name the approver.")
-        if draft.get("uploaded_by") and approver.lower() == draft["uploaded_by"].lower():
-            raise HTTPException(409, "The approver must be someone other than the person who uploaded the policy.")
+        makers = {draft.get("uploaded_by") or "", *draft["editors"], *(r.get("by", "") for r in draft["resolutions"].values())}
+        if approver.lower() in {m.lower() for m in makers if m}:
+            raise HTTPException(409, "The approver must be someone other than the person who uploaded the policy, "
+                                     "edited this draft or decided its issues.")
         current = construction.review(draft)
         if current["blocking_open"]:
             raise HTTPException(409, f"{current['blocking_open']} blocking issue(s) are still open.")
         now = engine.clock()
         text = construction.publish_yaml(draft, approver, body.note, now)
-        cfg = parse_config(text)
+        try:
+            cfg = parse_config(text)
+        except Exception as e:
+            raise HTTPException(422, f"The configuration is not valid: {str(e)[:300]}")
+        if _dump(cfg.destination) != _dump(engine.cfg.destination):  # where packages and which secret go
+            raise HTTPException(409, "A policy draft cannot change the receiving system (destination). Change it in the "
+                                     "server's configuration file instead.")
         path = construction.save_published(text, cfg.version, published_dir)
         engine.activate(cfg)
         store.set_setting("active_config_version", cfg.version)

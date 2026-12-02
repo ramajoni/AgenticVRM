@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, Field, PrivateAttr
+from pydantic import BaseModel, Field, PrivateAttr, field_validator
 
 
 def matches(when: dict, profile: dict) -> bool:
@@ -221,8 +221,24 @@ class OpenAIVoiceConfig(BaseModel):
     # placeholders filled from agent_variables and the case (customer_name, documents_needed, application_no ...).
     # The same file as the Sarvam agent's prompt, so both providers follow one script.
     agent_prompt: str | None = None
+    # Calls whose caller is known only by their number (no signed token from a call we placed). Off: such calls are
+    # rejected. On: they are answered without any application details, since a caller number can be spoofed.
+    inbound_calls: bool = False
     max_call_seconds: int = 420                # the call is ended after this long
     no_answer_minutes: int = 10                # an outbound call that never connected counts as unanswered
+
+    @field_validator("agent_prompt")
+    @classmethod
+    def _script_in_voice_folder(cls, v: str | None) -> str | None:
+        """The script is sent to the AI as instructions, so it may only be a .md file under config/voice/ (never,
+        say, the .env file)."""
+        if v is None:
+            return v
+        parts = v.replace("\\", "/").split("/")
+        if v.startswith(("/", "\\")) or ":" in v or ".." in parts or parts[:2] != ["config", "voice"] \
+                or not v.endswith(".md"):
+            raise ValueError("agent_prompt must be a .md file under config/voice/")
+        return v
 
 
 class VoiceConfig(BaseModel):
