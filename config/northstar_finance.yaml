@@ -1,0 +1,132 @@
+# Client configuration - one file per bank / NBFC.
+# In the full portal this is what the client admin edits through the UI.
+
+client:
+  id: northstar
+  name: Northstar Finance
+  rm_name: Anjali            # the human RM this Virtual RM is a twin of
+  support_phone: "+91-80-0000-0000"
+  timezone: Asia/Kolkata
+
+# Service 1 - Nudge
+nudge:
+  enabled: true
+  idle_minutes: 60           # nudge when a customer has been silent this long
+  check_every_seconds: 120   # how often the scheduler looks for idle cases
+  max_nudges: 3              # after this many unanswered nudges -> escalate to RM
+  allowed_hours: [9, 20]     # local hours [start, end) when nudges may be sent
+
+# Service 2 - Collection & validation
+validation:
+  name_match_threshold: 0.80 # 0..1 similarity between documents and declared name
+  max_retries_per_document: 3
+
+products:
+  personal_loan:
+    name: Personal Loan
+    description: Unsecured loan for salaried customers, Rs 50,000 to Rs 15,00,000.
+    eligibility:
+      min_age: 21
+      max_age: 60
+      min_monthly_income: 25000
+    documents:
+      - id: pan
+        name: PAN card
+        accepted_types: [pan_card]
+        required_fields: [full_name, pan_number, date_of_birth]
+      - id: address_proof
+        name: Address proof (Aadhaar, passport, voter ID or driving licence)
+        accepted_types: [aadhaar, passport, voter_id, driving_licence]
+        required_fields: [full_name, address]
+        check_expiry: true
+      - id: salary_slip
+        name: Latest salary slip
+        accepted_types: [salary_slip]
+        required_fields: [full_name, employer_name, net_monthly_income]
+      - id: bank_statement
+        name: Bank statement, last 6 months
+        accepted_types: [bank_statement]
+        required_fields: [full_name]
+        months_required: 6
+
+    form_fields:
+      - {id: full_name, label: Full name as on PAN, prefill: full_name}
+      - {id: date_of_birth, label: Date of birth, type: date, verify_against: date_of_birth}
+      - id: pan_number
+        label: PAN
+        placeholder: ABCDE1234F
+        pattern: "^[A-Z]{5}[0-9]{4}[A-Z]$"
+        pattern_message: PAN must look like ABCDE1234F (capital letters)
+        verify_against: pan_number
+      - {id: email, label: Email, type: email}
+      - {id: employer_name, label: Employer, verify_against: employer_name}
+      - {id: monthly_income, label: Net monthly salary (Rs), type: number, min: 1000, verify_against: net_monthly_income, tolerance: 0.2}
+      - {id: loan_amount, label: Loan amount needed (Rs), type: number, min: 50000, max: 1500000}
+      - {id: tenure_months, label: Tenure (months), type: choice, options: ["12", "24", "36", "48", "60"]}
+      - {id: current_address, label: Current address, type: long_text}
+      - {id: consent, label: I agree that Northstar Finance may verify my details with credit bureaus and KYC registries, type: consent}
+
+  business_loan:
+    name: Business Loan
+    description: Working-capital loan for GST-registered businesses, up to Rs 50,00,000.
+    eligibility:
+      min_age: 23
+      max_age: 65
+    documents:
+      - id: pan
+        name: PAN card of the proprietor
+        accepted_types: [pan_card]
+        required_fields: [full_name, pan_number, date_of_birth]
+      - id: gst_certificate
+        name: GST registration certificate
+        accepted_types: [gst_certificate]
+        required_fields: [business_name, gst_number]
+      - id: bank_statement
+        name: Business bank statement, last 12 months
+        accepted_types: [bank_statement]
+        required_fields: [full_name]
+        months_required: 12
+    form_fields:
+      - {id: full_name, label: Proprietor name as on PAN, prefill: full_name}
+      - {id: date_of_birth, label: Proprietor date of birth, type: date, verify_against: date_of_birth}
+      - {id: pan_number, label: Proprietor PAN, placeholder: ABCDE1234F, pattern: "^[A-Z]{5}[0-9]{4}[A-Z]$", pattern_message: PAN must look like ABCDE1234F, verify_against: pan_number}
+      - {id: business_name, label: Business name, verify_against: business_name}
+      - {id: gst_number, label: GSTIN, placeholder: 29ABCDE1234F1Z5, pattern: "^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][0-9A-Z]Z[0-9A-Z]$", pattern_message: Enter a valid 15-character GSTIN, verify_against: gst_number}
+      - {id: business_type, label: Business type, type: choice, options: [Proprietorship, Partnership, LLP]}
+      - {id: annual_turnover, label: Annual turnover (Rs), type: number, min: 0}
+      - {id: loan_amount, label: Loan amount needed (Rs), type: number, min: 100000, max: 5000000}
+      - {id: phone, label: Mobile number, type: phone}
+      - {id: consent, label: I agree that Northstar Finance may verify my details with credit bureaus and KYC registries, type: consent}
+
+# Channel settings that are not secrets (secrets come from environment variables).
+channels:
+  whatsapp:
+    # Outside WhatsApp's 24-hour customer-service window only pre-approved templates may be sent.
+    # Create these in WhatsApp Manager, then put their names here.
+    reengage_template: vrm_document_reminder   # body: "Hi {{1}}, we still need: {{2}}. Reply here to continue."
+    rm_alert_template: vrm_rm_alert            # body: "Virtual RM update: {{1}}"
+    # First message to a customer added in the CRM (they have never written to us, so it must be a template).
+    outreach_template: vrm_welcome             # body: "Hi {{1}}, thank you for your interest in {{2}} at Northstar Finance. Reply here and I'll help you with your application."
+    template_language: en
+  email:
+    subject: "Your {client} loan application - documents"
+    poll_seconds: 60
+    require_sender_auth: true    # trust inbound mail only if the receiving server recorded DKIM or SPF pass
+
+# Service 6 - CRM outreach: a customer added in the CRM (EspoCRM Lead) gets the first message from us.
+crm:
+  channel_preference: [wa, em]   # WhatsApp if the lead has a phone, else email (Telegram bots cannot write first)
+  default_country_code: "91"     # for 10-digit phone numbers entered without one
+  product_field: cLoanProduct    # Lead field holding the product (id or name); empty -> the customer picks in chat
+
+# Service 7 - Voice: new CRM leads with a phone number get a call from the Sarvam Voice Agents agent first;
+# the written follow-up goes after the call. Credentials and ids are in the environment (see .env.example).
+voice:
+  allowed_hours: [9, 20]         # local hours [start, end) for calls; outside them the Virtual RM writes instead
+  initial_language: null         # e.g. Hindi; null = the agent's own default
+  agent_variables:               # Sarvam agent variable <- Virtual RM value (list only variables your agent defines)
+    user_name: customer_name
+    whatsapp_number: phone
+    documents_pending: documents_needed
+    document_status: document_status
+  summary_variable: call_summary # the agent fills this in; it goes on the case timeline as the call summary

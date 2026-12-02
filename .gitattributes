@@ -1,0 +1,6 @@
+# Text files keep LF in the repository; PDFs and images are never converted.
+* text=auto
+*.pdf binary
+*.png binary
+*.jpg binary
+*.db binary

@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Virtual RM Console</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap">
+<link rel="stylesheet" href="/static/console/console.css">
+</head>
+<body>
+<div id="login" class="login" hidden>
+  <form class="login-card" id="login-form">
+    <div class="brand"><img class="brand-logo" src="/static/brand/ajoni-logo.png" alt="Ajoni Technologies" width="160" height="55"><span class="brand-sub">Virtual RM OS</span></div>
+    <label for="username">Username</label>
+    <input id="username" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+    <label for="password">Password</label>
+    <input id="password" type="password" autocomplete="current-password" required>
+    <p class="login-error" id="login-error" role="alert"></p>
+    <button class="btn primary" type="submit">Sign in</button>
+  </form>
+  <form class="login-card" id="setup-form" hidden>
+    <div class="brand"><img class="brand-logo" src="/static/brand/ajoni-logo.png" alt="Ajoni Technologies" width="160" height="55"><span class="brand-sub">Virtual RM OS</span></div>
+    <p class="small" style="margin:0">First-time setup: create the admin account. You need the console key
+      (CONSOLE_KEY on the server). After this, admins add everyone else under Configuration &gt; Users.</p>
+    <label for="setup-key">Console key</label>
+    <input id="setup-key" type="password" autocomplete="off" required>
+    <label for="setup-name">Your name</label>
+    <input id="setup-name" autocomplete="name" required>
+    <label for="setup-user">Username</label>
+    <input id="setup-user" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+    <label for="setup-pass">Password (at least 10 characters)</label>
+    <input id="setup-pass" type="password" autocomplete="new-password" minlength="10" required>
+    <p class="login-error" id="setup-error" role="alert"></p>
+    <button class="btn primary" type="submit">Create admin and sign in</button>
+  </form>
+</div>
+
+<div class="shell" id="shell" hidden>
+  <aside class="sidebar">
+    <div class="brand"><img class="brand-logo" src="/static/brand/ajoni-logo.png" alt="Ajoni Technologies" width="160" height="55"><span class="brand-sub">Virtual RM OS</span></div>
+    <nav id="nav" aria-label="Main">
+      <a href="#/overview" data-view="overview"><span class="ico" data-icon="grid"></span>Overview</a>
+      <a href="#/inbox" data-view="inbox"><span class="ico" data-icon="flag"></span>Needs you<span class="count" id="nav-needs"></span></a>
+      <a href="#/cases" data-view="cases"><span class="ico" data-icon="list"></span>Cases</a>
+      <a href="#/activity" data-view="activity"><span class="ico" data-icon="pulse"></span>Agent activity</a>
+      <a href="#/config" data-view="config"><span class="ico" data-icon="sliders"></span>Configuration</a>
+    </nav>
+    <div class="agent-status" id="agent-status"></div>
+  </aside>
+  <div class="main">
+    <header class="topbar">
+      <div>
+        <div class="client" id="client-name"></div>
+        <div class="muted small" id="clock"></div>
+      </div>
+      <div class="topbar-right">
+        <button class="btn ghost small" id="theme-toggle" type="button" aria-label="Toggle theme">Theme</button>
+        <span class="muted small" id="me"></span>
+        <button class="btn ghost small" id="sign-out" type="button">Sign out</button>
+      </div>
+    </header>
+    <main id="view" tabindex="-1"></main>
+  </div>
+</div>
+<script type="module" src="/static/console/console.js"></script>
+</body>
+</html>

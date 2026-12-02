@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Application form</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap">
+<style>
+  /* Ajoni Technologies theme (ajonitech.com) */
+  :root {
+    --bg: #f7fafc; --surface: #ffffff; --text: #102033; --heading: #0b1f33; --muted: #728097; --border: #e3eaf0;
+    --accent: #0b1f33; --accent-text: #ffffff; --focus: #0891b2; --error: #b42318; --chip: #eff8fb;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #071624; --surface: #0b1f33; --text: #e6eef6; --heading: #ffffff; --muted: #93a4b8; --border: #1b3550;
+            --accent: #2dd4bf; --accent-text: #04201c; --focus: #22d3ee; --error: #ff8a80; --chip: #0e2740; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); -webkit-font-smoothing: antialiased;
+         font: 16px/1.55 Inter, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 560px; margin: 0 auto; padding: 24px 16px 48px; }
+  h2 { font-size: 1.5rem; margin: 0 0 4px; font-weight: 800; letter-spacing: -.03em; color: var(--heading); }
+  .a2ui-column { display: flex; flex-direction: column; gap: 14px; }
+  .a2ui-row { display: flex; gap: 12px; flex-wrap: wrap; }
+  .a2ui-card { background: var(--surface); border: 1px solid var(--border); border-radius: 22px; padding: 22px;
+               box-shadow: 0 14px 38px rgba(15, 32, 51, .07); }
+  .a2ui-text { margin: 0; }
+  .a2ui-caption { margin: 0; color: var(--muted); font-size: .9rem; }
+  .a2ui-field { display: flex; flex-direction: column; gap: 6px; }
+  .a2ui-label { font-weight: 600; font-size: .95rem; }
+  input, textarea { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--border);
+                    border-radius: 12px; padding: 10px 12px; width: 100%; }
+  textarea { min-height: 80px; resize: vertical; }
+  input:focus, textarea:focus, button:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+  .a2ui-check, [data-id^="error_"], [data-id="status"] { color: var(--error); font-size: .85rem; }
+  .a2ui-check:empty { display: none; }
+  .a2ui-checkbox { display: grid; grid-template-columns: auto 1fr; gap: 10px; align-items: start; }
+  .a2ui-checkbox input { width: 20px; height: 20px; margin-top: 2px; }
+  .a2ui-checkbox .a2ui-check { grid-column: 2; }
+  .a2ui-choices { display: flex; flex-wrap: wrap; gap: 8px; }
+  .a2ui-chip { font: inherit; border: 1px solid var(--border); background: var(--chip); color: var(--text);
+               border-radius: 999px; padding: 6px 14px; cursor: pointer; }
+  .a2ui-chip[aria-pressed="true"] { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+  .a2ui-button { font: inherit; font-weight: 800; border: 1px solid var(--border); background: var(--surface);
+                 color: var(--text); border-radius: 999px; padding: 12px 22px; cursor: pointer; }
+  .a2ui-button.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent);
+                         box-shadow: 0 16px 34px rgba(11, 31, 51, .16); }
+  .a2ui-button:disabled { opacity: .6; cursor: progress; }
+  .a2ui-button p { margin: 0; }
+  #problem { color: var(--error); }
+</style>
+</head>
+<body>
+<main>
+  <div id="app" aria-live="polite"><p class="a2ui-caption">Loading your form...</p></div>
+  <p id="problem" role="alert"></p>
+</main>
+<script type="module">
+  import { A2UIRenderer } from "/static/a2ui-renderer.js";
+
+  const endpoint = location.pathname.replace(/\/$/, "") + "/a2ui";
+  const problem = document.getElementById("problem");
+  const parse = (text) => text.split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  const surfaceMessages = (msgs) => {
+    // Error envelopes are for this page, not for the surface.
+    for (const m of msgs.filter((m) => m.error)) problem.textContent = m.error.message;
+    return msgs.filter((m) => !m.error);
+  };
+
+  const renderer = new A2UIRenderer(document.getElementById("app"), {
+    async onAction(message) {
+      problem.textContent = "";
+      const r = await fetch(endpoint, { method: "POST", headers: { "Content-Type": "application/json" },
+                                        body: JSON.stringify(message) });
+      if (!r.ok) { problem.textContent = "Something went wrong. Please try again."; return []; }
+      return surfaceMessages(parse(await r.text()));
+    },
+  });
+
+  const r = await fetch(endpoint);
+  if (r.ok) renderer.process(surfaceMessages(parse(await r.text())));
+  else document.getElementById("app").textContent = "This link has expired. Please ask for a new one in chat.";
+</script>
+</body>
+</html>

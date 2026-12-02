@@ -1,0 +1,175 @@
+# Virtual RM PoC configuration for SBI Securities.
+# ILLUSTRATIVE ONLY: the product, documents and rules below are sample values for the first PoC
+# (synthetic data, Telegram, simulated CRM, mock receiving endpoint). They are not SBI Securities policy.
+# Every case pins the version of this file it started on (a content hash), so edits never change cases in flight.
+
+client:
+  id: sbi_securities_poc
+  name: SBI Securities
+  rm_name: your relationship manager
+  support_phone: ""
+  timezone: Asia/Kolkata
+  welcome: |-
+    Hi {name},
+
+    Your loan application ({loan_no}) is under process. Kindly submit the following documents to expedite the process:
+    {documents}
+
+consent:                     # asked when the customer opens their case link, before anything is collected
+  required: true
+  version: poc-2026-11-30
+  text: >-
+    I agree that {client} may contact me on this channel about this application and process the details and
+    documents I share here for it. I can stop at any time by sending STOP.
+
+nudge:
+  enabled: true
+  idle_minutes: 60
+  check_every_seconds: 120
+  max_nudges: 3
+  allowed_hours: [9, 20]
+
+validation:
+  name_match_threshold: 0.80
+  max_retries_per_document: 3
+
+products:
+  sample_personal_loan:
+    name: Sample Personal Loan
+    description: Illustrative unsecured loan used to demonstrate the PoC. Not an SBI Securities product.
+    eligibility:
+      min_age: 21
+      max_age: 60
+      min_monthly_income: 25000
+
+    # Asked only if the CRM did not send it. Decides which income evidence applies.
+    applicant_fields:
+      - id: employment_type
+        question: Are you salaried or self-employed?
+        options: {salaried: Salaried, self_employed: Self-employed}
+
+    # Each document may also carry why: (why the lender needs it) and alternatives: (what else is accepted), used to
+    # answer customers' questions about it; without them, sensible defaults per document type are used.
+    documents:
+      - id: pan
+        name: PAN card
+        accepted_types: [pan_card]
+        required_fields: [full_name, pan_number, date_of_birth]
+      # Salaried applicants
+      - id: salary_slip
+        name: Latest salary slip
+        accepted_types: [salary_slip]
+        required_fields: [full_name, employer_name, net_monthly_income]
+        when: {employment_type: salaried}
+      - id: bank_statement
+        name: Bank statement, last 3 months
+        accepted_types: [bank_statement]
+        required_fields: [full_name]
+        months_required: 3
+        when: {employment_type: salaried}
+      # Self-employed applicants: alternative income evidence
+      - id: itr
+        name: Income tax return (ITR), latest year
+        accepted_types: [itr]
+        required_fields: [full_name]
+        when: {employment_type: self_employed}
+      - id: gst_certificate
+        name: GST registration certificate
+        accepted_types: [gst_certificate]
+        required_fields: [business_name, gst_number]
+        when: {employment_type: self_employed}
+
+    # The Virtual RM asks these in the chat (any channel); "page" sends a form link instead. Each applicant is asked
+    # only the fields that apply to them (when:) and that the application does not already know: the CRM and chat
+    # fill in name and email; the PAN card and salary slip fill in PAN, date of birth, employer and salary.
+    form_mode: chat
+    form_fields:
+      - {id: full_name, label: Full name as on PAN, prefill: full_name}
+      - {id: date_of_birth, label: Date of birth, type: date, verify_against: date_of_birth,
+         question: "What is your date of birth? (for example 12-04-1990)"}
+      - id: pan_number
+        label: PAN
+        placeholder: ABCDE1234F
+        pattern: "^[A-Z]{5}[0-9]{4}[A-Z]$"
+        pattern_message: PAN must look like ABCDE1234F (capital letters)
+        verify_against: pan_number
+        question: What is your PAN? (for example ABCDE1234F)
+      - {id: email, label: Email, type: email, question: "What is your email address?"}
+      - {id: loan_amount, label: Loan amount needed (Rs), type: number, min: 50000, max: 1500000,
+         question: "How much would you like to borrow? (Rs 50,000 to Rs 15 lakh)"}
+      - {id: tenure_months, label: Tenure (months), type: choice, options: ["12", "24", "36", "48"],
+         question: "Over how many months would you like to repay?"}
+      # Salaried applicants
+      - {id: employer_name, label: Employer name, verify_against: employer_name, when: {employment_type: salaried},
+         question: "Which company do you work for?"}
+      - {id: monthly_income, label: Net monthly salary (Rs), type: number, min: 1000, verify_against: net_monthly_income,
+         tolerance: 0.2, when: {employment_type: salaried}, question: "What is your take-home salary each month?"}
+      # Self-employed applicants
+      - {id: business_name, label: Business name, verify_against: business_name, when: {employment_type: self_employed},
+         question: "What is the name of your business?"}
+      - {id: years_in_business, label: Years in business, type: number, min: 0, max: 80,
+         when: {employment_type: self_employed}, question: "How many years has your business been running?"}
+      - {id: consent, label: I confirm the details I give are correct and agree they may be verified, type: consent}
+
+channels:
+  whatsapp: {}
+  email:
+    subject: "Your {client} application - documents"
+  # Karix SMS: the text must match the template registered on DLT exactly ({name}, {loan_no}, {link}, {client}).
+  sms:
+    link_text: "Dear {name}, your {client} loan application {loan_no} needs a few documents. Send them securely here: {link}"
+  # One message, shaped per channel (WhatsApp bullets, one-paragraph SMS, spoken voice). With an AI model, longer
+  # messages are also rephrased; a rewrite that drops any link, reference number or amount is not used.
+  style:
+    llm_rewrite: [wa, tg, em, sms, voice]
+    min_length: 180
+    limits: {wa: 700, tg: 1000, sms: 300, voice: 320}
+    llm_picker: true             # the AI may choose the channel for reminders and RM messages (rules otherwise)
+  # Karix WhatsApp: the template approved for the chat link, and its parameters in order.
+  karix_whatsapp:
+    link_template: null          # e.g. vrm_chat_link, once approved through Karix
+    link_parameters: [name, loan_no, link]
+
+# Simulated CRM (EspoCRM): each new lead becomes one case per loan, with one web chat link (the same every time).
+# The link is written back to the lead and emailed to the customer with the welcome; the chat collects documents.
+crm:
+  channel_preference: [wc]
+  email_link: true
+  product_field: cLoanProduct
+  profile_fields: {employment_type: cEmploymentType}
+  application_no_field: cLoanApplicationNo   # quoted in the welcome as {loan_no}
+
+# Outbound calls: the Sarvam agent "Ram" (script: config/voice/sbi_ram_agent.md). Keys are the agent's variables,
+# values are what the Virtual RM fills in. Only list variables the agent defines: add follow_up_channel and
+# application_no to the agent, then uncomment them here.
+voice:
+  # Who runs voice, part by part: sarvam | openai
+  speech: sarvam           # voice notes, spoken replies and voice mode in the chat
+  calls: sarvam            # phone calls: the Sarvam agent, or OpenAI Realtime over SIP (needs a telephony provider)
+  openai:                  # used for each part set to openai (OPENAI_API_KEY; calls also need OPENAI_PROJECT_ID
+                           # and OPENAI_WEBHOOK_SECRET, plus TELEPHONY_PROVIDER to dial out)
+    agent_prompt: config/voice/sbi_ram_agent.md   # the same script as the Sarvam agent, filled with the case facts
+    realtime_voice: marin
+    tts_voice: coral
+  allowed_hours: [9, 20]
+  initial_language: Hindi
+  agent_variables:
+    user_name: customer_name
+    whatsapp_number: phone
+    documents_pending: documents_needed
+    document_status: document_status
+    # follow_up_channel: follow_up_channel   # WhatsApp / Telegram / email / empty: where the link will really go
+    # application_no: application_no
+  summary_variable: call_summary
+
+# Mock receiving system served by this process (set MOCK_DESTINATION_KEY and DESTINATION_API_KEY to the same value).
+# DESTINATION_URL overrides the URL below.
+destination:
+  name: mock receiving system
+  url: http://127.0.0.1:8000/mock/destination/packages
+  api_key_env: DESTINATION_API_KEY
+  auth_header: X-Api-Key
+  trigger: auto
+  timeout_seconds: 15
+  max_attempts: 5
+  retry_seconds: 60
