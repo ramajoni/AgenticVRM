@@ -152,8 +152,11 @@ def test_outbound_calls_need_a_telephony_provider_then_go_to_openais_sip_address
     phone, sip_uri, headers = v.voice.dialer.dialled[0]
     assert sip_uri == "sip:proj_123@sip.api.openai.com;transport=tls" and list(headers) == [CASE_HEADER]
     token = headers[CASE_HEADER]  # <URID>.<expiry>.<signature>: only this server can make one
-    assert token.startswith(v.case.urid + ".") and v.voice._verified_case(token).customer_id == v.case.customer_id
-    assert v.eng.store.get_case(v.case.customer_id).voice_attempt_id == ATTEMPT_PREFIX + "CA-1"
+    urid, nonce, expires, sig = token.rsplit(".", 3)  # <URID>.<this call's nonce>.<expiry>.<signature>
+    assert urid == v.case.urid and v.eng.store.get_case(v.case.customer_id).voice_attempt_id == ATTEMPT_PREFIX + nonce
+    assert v.voice._claim(token).customer_id == v.case.customer_id  # the call we placed is claimed once...
+    assert v.voice._claim(token) is None  # ...and never again
+    assert v.eng.store.get_case(v.case.customer_id).voice_attempt_id is None
 
 
 def test_an_incoming_call_is_verified_matched_to_its_case_and_accepted_with_the_agent(v, monkeypatch):
@@ -179,13 +182,19 @@ def test_an_incoming_call_is_verified_matched_to_its_case_and_accepted_with_the_
 
     urid = v.case.urid  # none of these may hear the customer's details
     past = int(v.eng.clock().timestamp()) - 1
-    for i, header in enumerate([token,  # replayed: the token answers one call only
+    run(v.voice.call(v.case.customer_id, "919899000001"))  # a newer call is waiting now
+    newer = v.voice.dialer.dialled[1][2][CASE_HEADER]
+    nonce = newer.split(".")[1]
+    for i, header in enumerate([token,  # replayed, and from an earlier call: it cannot answer the newer one
                                 urid,  # a bare reference anyone could guess
-                                f"{urid}.{past + 99999}.{'0' * 32}",  # forged signature
-                                f"{urid}.{past}.{v.voice._sign(urid, past)}"]):  # expired
+                                f"{urid}.{nonce}.{past + 99999}.{'0' * 32}",  # forged signature
+                                f"{urid}.{nonce}.{past}.{v.voice._sign(urid, nonce, past)}"]):  # expired
         assert "rejected" in call_in(f"rtc_bad{i}", {CASE_HEADER: header}), header
     assert call_in("rtc_4", {"From": "<sip:+919899000001@carrier>"})["rejected"]  # caller ID alone: off by default
     assert len(v.calls.accepted) == 1 and len(v.calls.rejected) == 5
+    assert call_in("rtc_newer", {CASE_HEADER: newer}) == {"ok": True}  # the newer call's own token works, once
+    assert call_in("rtc_twice", {CASE_HEADER: newer})["rejected"]
+    assert len(v.calls.accepted) == 2
 
     v.cfg.voice.openai.inbound_calls = True  # switched on: answered, but with no application details at all
     assert call_in("rtc_5", {"From": "<sip:+919899000001@carrier>"}) == {"ok": True}

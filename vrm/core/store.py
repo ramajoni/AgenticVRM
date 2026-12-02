@@ -362,6 +362,14 @@ class Store:
             f"SELECT * FROM cases WHERE crm_id IS NOT NULL AND COALESCE(crm_status, '') NOT IN ({marks}) "
             "ORDER BY created_at", skip_statuses)]
 
+    def claim_voice_attempt(self, customer_id: str, attempt: str) -> bool:
+        """Clear the pending call attempt only if it is exactly `attempt`, in one statement: of two callers presenting
+        the same attempt, only one gets True."""
+        with self.db:
+            done = self.db.execute("UPDATE cases SET voice_attempt_id=NULL WHERE customer_id=? AND voice_attempt_id=?",
+                                   (customer_id, attempt))
+        return done.rowcount == 1
+
     def all_cases(self) -> list[Case]:
         return [self._case(r) for r in self.db.execute("SELECT * FROM cases ORDER BY created_at")]
 

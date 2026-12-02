@@ -50,7 +50,7 @@ follow-up. OpenAI does not dial phones: a telephony provider (Twilio, Exotel, Pl
 `sip:<OPENAI_PROJECT_ID>@sip.api.openai.com;transport=tls`. Outbound calls need that provider's dialer
 (`TELEPHONY_PROVIDER`; none is built in yet, so until then the customer gets the written follow-up and the console says
 why). A call is answered with the customer's facts only when it carries the signed, expiring, single-use token of a
-call this server placed (header `X-VRM-Case`). Calls known only by the caller's number are rejected unless
+call this server placed (header `X-VRM-Case`, bound to that call by a nonce and claimed once). Calls known only by the caller's number are rejected unless
 `voice.openai.inbound_calls` is on, and even then are answered without any application details (a caller number can be
 spoofed): the agent offers a call back from the RM. `voice.openai.agent_prompt` must be a `.md` file under
 `config/voice/`, since its text is sent to the AI. In the OpenAI
@@ -693,7 +693,7 @@ pip install -r requirements-dev.txt   # pytest, and the official A2A SDK for the
 pytest -q
 ```
 
-230 tests, no network. They stub the AI, the Meta Graph API, SMTP and Sarvam, and cover:
+231 tests, no network. They stub the AI, the Meta Graph API, SMTP and Sarvam, and cover:
 - the document flow and rules
 - WhatsApp signatures, buttons, uploads, de-duplication, 24-hour templates and RM commands
 - email threading, attachments and loop protection

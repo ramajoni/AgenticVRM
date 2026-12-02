@@ -32,3 +32,24 @@ def test_the_store_can_be_used_from_several_threads_at_once(tmp_path):
         t.join()
     assert errors == []
     assert sum(len(store.timeline(f"wc:case{i}")) for i in range(4)) == 8 * 150
+
+
+def test_a_pending_call_is_claimed_by_one_caller_only_even_at_the_same_moment(tmp_path):
+    # Two incoming calls with the same token: only one may be answered with the customer's details.
+    store = Store(tmp_path / "vrm.db")
+    now = datetime(2026, 12, 2, 9, 0, tzinfo=timezone.utc)
+    store.create_case("wc:c1", "wc", "Customer", now)
+    store.update_case("wc:c1", voice_attempt_id="openai:nonce-1")
+    start, results = threading.Barrier(8), []
+
+    def claim():
+        start.wait()
+        results.append(store.claim_voice_attempt("wc:c1", "openai:nonce-1"))
+
+    threads = [threading.Thread(target=claim) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert results.count(True) == 1 and store.get_case("wc:c1").voice_attempt_id is None
+    assert store.claim_voice_attempt("wc:c1", "openai:other") is False

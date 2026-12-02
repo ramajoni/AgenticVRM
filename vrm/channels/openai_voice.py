@@ -3,14 +3,15 @@
 OpenAI does not dial phones. A telephony provider carries each call over SIP to the OpenAI project's address,
 sip:<OPENAI_PROJECT_ID>@sip.api.openai.com;transport=tls:
   - outbound: the provider dials the customer and connects the answered call there, with the header
-    X-VRM-Case: <URID>.<expiry>.<signature> (TELEPHONY_PROVIDER picks the provider's dialer; none is built in yet, so
+    X-VRM-Case: <URID>.<nonce>.<expiry>.<signature> (TELEPHONY_PROVIDER picks the provider's dialer; none is built in yet, so
     outbound calls are refused with that reason and the customer gets the written follow-up instead);
   - inbound (voice.openai.inbound_calls, off by default): the lender's number is routed there and the caller's number
     finds their open case. A caller number can be spoofed, so such a call is answered without any application
     details: the agent offers a call back from the RM and records it.
 
-Only a call carrying a valid signature for a call we placed, still pending and not expired, is answered with the
-customer's facts; the token is used once (the pending attempt is cleared when the call is accepted).
+Only a call carrying a valid, unexpired signature for the call we placed last (its nonce is stored on the case) is
+answered with the customer's facts. The token is claimed in one database statement before the call is accepted, so
+it answers one call only, and a token from an earlier call cannot answer a later one.
 
 OpenAI then posts realtime.call.incoming, signed with the project's webhook secret (OPENAI_WEBHOOK_SECRET), to
 <PUBLIC_BASE_URL>/voice/openai/webhook. The Virtual RM accepts the call with the calling agent's script (the same
@@ -26,6 +27,7 @@ import hmac
 import logging
 import os
 import re
+import secrets
 from datetime import timedelta
 from pathlib import Path
 from typing import Literal, Protocol
@@ -142,28 +144,29 @@ class OpenAIVoice:
                                      set(self.dispatcher.channels) | self.link_channels)
 
     # ---------------------------------------------------------------- which case a call is for
-    def case_token(self, urid: str) -> str:
-        """The header value for a call we place: the case, an expiry and a signature only this server can make."""
+    def case_token(self, urid: str, nonce: str) -> str:
+        """The header value for one call we place: the case, that call's nonce, an expiry, and a signature only this
+        server can make."""
         expires = int(self.engine.clock().timestamp()) + self.cfg.openai.no_answer_minutes * 60 + 300
-        return f"{urid}.{expires}.{self._sign(urid, expires)}"
+        return f"{urid}.{nonce}.{expires}.{self._sign(urid, nonce, expires)}"
 
-    def _sign(self, urid: str, expires: int) -> str:
-        return hmac.new(self._key, f"{urid}.{expires}".encode(), hashlib.sha256).hexdigest()[:32]
+    def _sign(self, urid: str, nonce: str, expires: int) -> str:
+        return hmac.new(self._key, f"{urid}.{nonce}.{expires}".encode(), hashlib.sha256).hexdigest()[:32]
 
-    def _verified_case(self, token: str):
-        """The case a signed token names, if the signature is ours, it has not expired, and we are still waiting for
-        that call (so each token answers one call)."""
+    def _claim(self, token: str):
+        """The case a token is for, if the signature is ours, it has not expired, and it is the call we are waiting
+        for: then that call is claimed (cleared) at once, so no other call can use the token."""
         try:
-            urid, expires, sig = token.rsplit(".", 2)
+            urid, nonce, expires, sig = token.rsplit(".", 3)
             expires = int(expires)
         except ValueError:
             return None
-        if not hmac.compare_digest(sig, self._sign(urid, expires)) or expires < self.engine.clock().timestamp():
+        if not hmac.compare_digest(sig, self._sign(urid, nonce, expires)) or expires < self.engine.clock().timestamp():
             return None
         case = self.engine.store.get_case_by_urid(urid)
-        if not case or not (case.voice_attempt_id or "").startswith(ATTEMPT_PREFIX):
+        if not case or not self.engine.store.claim_voice_attempt(case.customer_id, ATTEMPT_PREFIX + nonce):
             return None
-        return case
+        return self.engine.store.get_case(case.customer_id)
 
     def script(self, customer_id: str, phone: str | None = None) -> str:
         """The agent's instructions for this customer: the configured script (or a default) and the closing rule."""
@@ -184,16 +187,19 @@ class OpenAIVoice:
             self.engine.store.log(customer_id, "system", "call", "OpenAI calls need a telephony provider to dial out "
                                   "(TELEPHONY_PROVIDER); writing instead", now)
             return None
+        nonce = secrets.token_hex(12)  # this call's own token: a token from an earlier call no longer works
+        self.engine.store.update_case(customer_id, voice_attempt_id=ATTEMPT_PREFIX + nonce)  # before the phone rings
+        self._placed[case.customer_id] = now
         try:
-            attempt = await self.dialer.dial(phone, self.sip_uri, {CASE_HEADER: self.case_token(case.urid)})
+            attempt = await self.dialer.dial(phone, self.sip_uri, {CASE_HEADER: self.case_token(case.urid, nonce)})
         except Exception:
             log.exception("%s could not dial %s", self.dialer.name, case.urid)
             attempt = None
         if not attempt:
+            self.engine.store.claim_voice_attempt(case.customer_id, ATTEMPT_PREFIX + nonce)  # nothing to wait for
+            self._placed.pop(case.customer_id, None)
             self.engine.store.log(customer_id, "system", "call", "Voice call could not be placed; writing instead", now)
             return None
-        self.engine.store.update_case(customer_id, voice_attempt_id=ATTEMPT_PREFIX + attempt)
-        self._placed[case.customer_id] = now
         self.engine.store.log(customer_id, "system", "call",
                               f"Voice call placed (OpenAI Realtime via {self.dialer.name}, attempt {attempt})", now)
         return attempt
@@ -220,7 +226,7 @@ class OpenAIVoice:
         caller's number, unverified. (None, False) when neither."""
         token = headers.get(CASE_HEADER.lower())
         if token:
-            case = self._verified_case(token)
+            case = self._claim(token)  # claimed here, before anything is awaited
             return (case, True) if case else (None, False)  # a bad or replayed token never falls back to caller ID
         if not self.cfg.openai.inbound_calls:
             return None, False
@@ -272,8 +278,6 @@ class OpenAIVoice:
         await self.client.realtime.calls.accept(call_id, **payload.model_dump(exclude_none=True))
         now = self.engine.clock()
         self._placed.pop(case.customer_id, None)
-        if verified:
-            self.engine.store.update_case(case.customer_id, voice_attempt_id=None)  # connected: the token is spent
         self.engine.store.log(case.customer_id, "system", "call", "Call connected (OpenAI Realtime)" if verified else
                               "Incoming call from this case's number (caller not verified: no details shared)", now)
         self.calls[call_id] = asyncio.create_task(self.follow(call_id, case.customer_id, agent, outcome))
